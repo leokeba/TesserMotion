@@ -121,7 +121,8 @@ public:
     StepDirMotor(PulseOutput& output, TmcDriver& chip, StepDirGroup& group, const StepDirConfig& config,
                  Gpio* gpio = nullptr);
 
-    // Set before Motion starts, or under lock() afterwards.
+    // Set before Motion starts, or under lock() afterwards. A lower maxSpeed,
+    // and ramp.acceleration, apply to what plays at the next tick.
     Settings settings;
 
     // MotionDrive. enable() enables the whole group: the enable line is shared.
@@ -141,6 +142,14 @@ public:
     // To `position256` (canonical units), at the nearest pulse: as
     // moveRelative(), and during a move it replaces the end.
     bool moveTo(int64_t position256, float maxSpeed, float acceleration, float deceleration, bool force = false);
+    // A running move's rates, changed as it plays (the end stays). A lower
+    // deceleration it can no longer stop in brakes past the end and comes
+    // back. False without a move. moveRates() reads them (zeros: no move).
+    struct MoveRates {
+        float maxSpeed = 0, acceleration = 0, deceleration = 0;
+    };
+    bool setMoveRates(float maxSpeed, float acceleration, float deceleration);
+    MoveRates moveRates();
     // Canonical open-loop position in 1/256 full-step units, independent of
     // MRES. Exact at rest; while a train plays, where the train started.
     int64_t commandedPosition256();
@@ -191,6 +200,11 @@ private:
     // Pulses from the position (a playing train's start) to the move's end.
     int64_t pulsesToEnd() const;
     void endMove(MoveState state);
+    float speedLimit() const;
+    // Checks a move's rates and clamps and rounds its speed.
+    bool ratesOk(float& maxSpeed, float acceleration, float deceleration) const;
+    // Posts the move's end and rates to a playing train (a stop, once held).
+    void postMove();
     bool moveGuards(bool force, float& maxSpeed, float acceleration, float deceleration, int64_t& units);
     bool startMove(int64_t end256, int64_t units, float maxSpeed, float acceleration, float deceleration);
     // A new end or a stop for the playing train, from the lock's side; the
@@ -237,6 +251,7 @@ private:
     int trainDir_ = 1;
     uint16_t trainMicrosteps_ = 0;
     uint64_t trainSteps64_ = 0;
+    float trainAcceleration_ = 0;       // a velocity train's ramp, as last given to the refill
     bool moveActive_ = false;
     bool moveCancelled_ = false;        // hold() asked for a stop
     int64_t moveEnd256_ = 0;

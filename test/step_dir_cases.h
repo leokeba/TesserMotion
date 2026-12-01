@@ -654,6 +654,80 @@ TEST(step_dir_set_commanded_position_at_rest_and_while_moving) {
     CHECK(!r.motor1.setCommandedPosition(int64_t(1) << 62));
 }
 
+TEST(step_dir_velocity_takes_a_new_acceleration_while_it_plays) {
+    StepDirRig r;
+    r.motor1.ramp.acceleration = 1000;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(1000));
+    r.tick(2);
+    r.out1.pump(5);
+    CHECK(r.out1.periods.back() > 50000u);  // still slow: ~100 µsteps/s
+    r.motor1.ramp.acceleration = 0;         // jumps from now on
+    r.tick();
+    r.out1.pump(3);
+    CHECK_EQ(r.out1.periods.back(), 10000u);  // 1000 µsteps/s at 10 MHz
+    CHECK_EQ(r.out1.starts, 1u);
+}
+
+TEST(step_dir_move_rates_change_while_it_plays) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(!r.motor1.setMoveRates(1000, 1000, 1000));  // no move
+    CHECK(r.motor1.moveRates().maxSpeed == 0);
+    CHECK(r.motor1.moveTo(5000 * 16, 500, 5000, 5000));
+    r.tick(2);
+    r.out1.pump(500);
+    CHECK_EQ(r.out1.periods.back(), 20000u);  // cruising at 500
+    CHECK(r.motor1.setMoveRates(2000, 5000, 5000));
+    CHECK(r.motor1.moveRates().maxSpeed == 2000);
+    r.out1.pump(1500);
+    CHECK_EQ(r.out1.periods.back(), 5000u);  // cruising at 2000
+    CHECK_EQ(r.out1.pump(100000), 3000u);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 5000 * 16);
+    CHECK_EQ(r.out1.starts, 1u);
+}
+
+TEST(step_dir_move_given_a_deceleration_too_low_to_stop_comes_back) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveTo(1000 * 16, 2000, 8000, 8000));
+    r.tick(2);
+    r.out1.pump(600);  // 400 left; 2000² / 16000 = 250 to stop
+    CHECK(r.motor1.setMoveRates(2000, 8000, 1000));  // 2000 to stop now
+    const size_t out = 600 + r.out1.pump(100000);
+    CHECK(out > 1000u);
+    r.tick(3);
+    CHECK_EQ(r.out1.pump(100000), out - 1000);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 1000 * 16);
+    CHECK_EQ(r.out1.starts, 2u);
+}
+
+TEST(step_dir_a_lowered_max_speed_applies_to_what_plays) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveTo(5000 * 16, 2000, 8000, 8000));
+    r.tick(2);
+    r.out1.pump(1000);
+    CHECK_EQ(r.out1.periods.back(), 5000u);
+    r.motor1.settings.maxSpeed = 500;
+    r.tick();
+    CHECK(r.motor1.moveRates().maxSpeed == 500);
+    r.out1.pump(500);
+    CHECK_EQ(r.out1.periods.back(), 20000u);
+    r.out1.pump(100000);
+    r.tick();
+    CHECK_EQ(r.motor1.commandedPosition256(), 5000 * 16);
+
+    CHECK(r.motor1.setVelocity(-400));
+    r.motor1.settings.maxSpeed = 300;
+    r.tick();
+    CHECK(r.motor1.velocity() == -300);
+}
+
 TEST(step_dir_zero_commanded_position_requires_enabled_idle_motor) {
     StepDirRig r;
     CHECK(!r.motor1.zeroCommandedPosition());
@@ -991,4 +1065,17 @@ TEST(step_dir_move_to_force_and_set_position_tree_actions) {
     CHECK(r.action("/a/moveRelative", std::string(move) + ",\"force\":true}").status == tesser::Status::Ok);
     CHECK_EQ(r.get("/a/velocity").body, "0");
     CHECK(r.action("/a/setCommandedPosition", "{}").status == tesser::Status::InvalidValue);
+}
+
+TEST(step_dir_set_move_rates_tree_action) {
+    StepDirTreeRig r;
+    CHECK(r.set("/a/enabled", "true").status == tesser::Status::Ok);
+    CHECK(r.action("/a/setMoveRates", "{\"maxSpeed\":100}").status == tesser::Status::NotAllowed);
+    CHECK(r.action("/a/moveTo", "{\"position256\":16000,\"maxSpeed\":200,\"acceleration\":500,\"deceleration\":800}")
+              .status == tesser::Status::Ok);
+    CHECK(r.action("/a/setMoveRates", "{\"maxSpeed\":400}").status == tesser::Status::Ok);
+    CHECK(r.motor1.moveRates().maxSpeed == 400);
+    CHECK(r.motor1.moveRates().deceleration == 800);  // kept
+    CHECK(r.action("/a/setMoveRates", "{\"acceleration\":\"fast\"}").status == tesser::Status::InvalidValue);
+    CHECK(r.action("/a/setMoveRates", "{\"deceleration\":-1}").status == tesser::Status::NotAllowed);
 }

@@ -234,6 +234,23 @@ void StepDirMotor::update(uint64_t now) {
         velocity_ = 0;
         target_.store(0, std::memory_order_relaxed);
     }
+    // Limits and rates changed while something plays apply at once.
+    const float limit = speedLimit();
+    if (fabsf(velocity_) > limit) {
+        velocity_ = velocity_ < 0 ? -limit : limit;
+        target_.store(static_cast<int32_t>(lroundf(velocity_)), std::memory_order_relaxed);
+    }
+    if (moveActive_ && moveMaxSpeed_ > limit && limit >= 1) {
+        moveMaxSpeed_ = static_cast<float>(lroundf(limit));
+        postMove();
+    }
+    const float acceleration = ramp.acceleration > 0 ? ramp.acceleration : 0;  // NaN too
+    if (train_ && !moveActive_ && acceleration != trainAcceleration_) {
+        trainAcceleration_ = acceleration;
+        StepPlanner scratch;
+        scratch.configure(acceleration, config_.tickHz, config_.highTicks + 2);
+        post(kVelocity, 0, scratch.profile());
+    }
     if (!group_.enabled() || !outputReady_.load(std::memory_order_relaxed)) return;
     if (output_.running()) return;  // the train brakes to rest, or moves on, by itself
     settleTrain();                  // it may have drained since the top of this tick
@@ -269,7 +286,8 @@ void StepDirMotor::update(uint64_t now) {
         mode_ = kMove;
         moveStepsRemaining_ = static_cast<uint64_t>(pulses < 0 ? -pulses : pulses);
     } else {
-        planner_.configure(ramp.acceleration, config_.tickHz, config_.highTicks + 2);
+        planner_.configure(acceleration, config_.tickHz, config_.highTicks + 2);
+        trainAcceleration_ = acceleration;
         mode_ = kVelocity;
         moveStepsRemaining_ = 0;
     }
@@ -389,7 +407,10 @@ void StepDirMotor::takeMailbox() {
     std::atomic_thread_fence(std::memory_order_acquire);
     if (mailboxSeq_.load(std::memory_order_relaxed) != seq) return;
     seenSeq_ = seq;
+    // A new ramp for a velocity train: none once a move has taken it over.
+    if (mode == kVelocity && mode_ != kVelocity) return;
     planner_.setProfile(profile);
+    if (mode == kVelocity) return;
     if (mode != kMove) {
         mode_ = kStop;
         return;
@@ -445,17 +466,7 @@ bool StepDirMotor::moveGuards(bool force, float& maxSpeed, float acceleration, f
     if (!group_.enabled() || !chip_.present() || !outputReady_.load(std::memory_order_relaxed)) return false;
     if (!commandedPositionValid_ && !force) return false;
     if (velocity_ != 0 && !force) return false;
-    if (!isfinite(maxSpeed) || !isfinite(acceleration) || !isfinite(deceleration) || maxSpeed <= 0 ||
-        acceleration <= 0 || deceleration <= 0 || acceleration > 4000000.0f || deceleration > 4000000.0f) {
-        return false;
-    }
-    const float speedLimit = settings.maxSpeed > 0 && isfinite(settings.maxSpeed) ? settings.maxSpeed : 0;
-    if (speedLimit <= 0) return false;
-    if (maxSpeed > speedLimit) maxSpeed = speedLimit;
-    if (maxSpeed > 51200.0f) maxSpeed = 51200.0f;
-    const long rounded = lroundf(maxSpeed);
-    if (rounded < 1) return false;
-    maxSpeed = static_cast<float>(rounded);
+    if (!ratesOk(maxSpeed, acceleration, deceleration)) return false;
 
     const uint16_t microsteps = chip_.microsteps();
     if (!unitsFor(microsteps, units)) return false;
@@ -463,6 +474,40 @@ bool StepDirMotor::moveGuards(bool force, float& maxSpeed, float acceleration, f
     if (moveActive_ && moveMicrosteps_ != microsteps) return false;
     if (train_ && trainMicrosteps_ != microsteps) return false;
     return true;
+}
+
+float StepDirMotor::speedLimit() const {
+    const float limit = settings.maxSpeed > 0 && isfinite(settings.maxSpeed) ? settings.maxSpeed : 0;
+    return limit < 51200.0f ? limit : 51200.0f;
+}
+
+bool StepDirMotor::ratesOk(float& maxSpeed, float acceleration, float deceleration) const {
+    if (!isfinite(maxSpeed) || !isfinite(acceleration) || !isfinite(deceleration) || maxSpeed <= 0 ||
+        acceleration <= 0 || deceleration <= 0 || acceleration > 4000000.0f || deceleration > 4000000.0f) {
+        return false;
+    }
+    const float limit = speedLimit();
+    if (limit <= 0) return false;
+    if (maxSpeed > limit) maxSpeed = limit;
+    const long rounded = lroundf(maxSpeed);
+    if (rounded < 1) return false;
+    maxSpeed = static_cast<float>(rounded);
+    return true;
+}
+
+void StepDirMotor::postMove() {
+    if (!train_ || !moveActive_) return;
+    StepPlanner scratch;
+    scratch.configureMove(moveMaxSpeed_, moveAcceleration_, moveDeceleration_, config_.tickHz,
+                          config_.highTicks + 2);
+    if (moveCancelled_) {
+        post(kStop, 0, scratch.profile());
+        return;
+    }
+    // The refill goes on to the end, or brakes and the next train comes back.
+    const int64_t pulses = pulsesToEnd();
+    const int64_t along = trainDir_ < 0 ? -pulses : pulses;
+    post(kMove, static_cast<uint32_t>(along), scratch.profile());
 }
 
 bool StepDirMotor::startMove(int64_t end256, int64_t units, float maxSpeed, float acceleration,
@@ -484,14 +529,7 @@ bool StepDirMotor::startMove(int64_t end256, int64_t units, float maxSpeed, floa
     }
     moveActive_ = true;
     moveState_ = MoveState::Running;
-    if (train_) {
-        // Retarget the playing train: the refill goes on to the new end, or
-        // brakes and the next train comes back.
-        StepPlanner scratch;
-        scratch.configureMove(maxSpeed, acceleration, deceleration, config_.tickHz, config_.highTicks + 2);
-        const int64_t along = trainDir_ < 0 ? -pulses : pulses;
-        post(kMove, static_cast<uint32_t>(along), scratch.profile());
-    }
+    postMove();  // retargets a playing train
     // A velocity this replaces: the refill reads the post first.
     velocity_ = 0;
     target_.store(0, std::memory_order_relaxed);
@@ -519,6 +557,24 @@ bool StepDirMotor::moveTo(int64_t position256, float maxSpeed, float acceleratio
     const int64_t d = position256 - base;
     const int64_t pulses = (d >= 0 ? d + units / 2 : d - units / 2) / units;
     return startMove(base + pulses * units, units, maxSpeed, acceleration, deceleration);
+}
+
+bool StepDirMotor::setMoveRates(float maxSpeed, float acceleration, float deceleration) {
+    Guard g(lock());
+    settleTrain();
+    if (!moveActive_ || !ratesOk(maxSpeed, acceleration, deceleration)) return false;
+    moveMaxSpeed_ = maxSpeed;
+    moveAcceleration_ = acceleration;
+    moveDeceleration_ = deceleration;
+    postMove();  // a train between trains takes them when it starts
+    return true;
+}
+
+StepDirMotor::MoveRates StepDirMotor::moveRates() {
+    Guard g(lock());
+    settleTrain();
+    if (!moveActive_) return MoveRates{};
+    return MoveRates{moveMaxSpeed_, moveAcceleration_, moveDeceleration_};
 }
 
 float StepDirMotor::velocity() {
@@ -583,10 +639,7 @@ void StepDirMotor::hold() {
         if (train_) {
             moveCancelled_ = true;
             moveState_ = MoveState::Stopping;
-            StepPlanner scratch;
-            scratch.configureMove(moveMaxSpeed_, moveAcceleration_, moveDeceleration_, config_.tickHz,
-                                  config_.highTicks + 2);
-            post(kStop, 0, scratch.profile());
+            postMove();
         } else {
             endMove(MoveState::Cancelled);
         }

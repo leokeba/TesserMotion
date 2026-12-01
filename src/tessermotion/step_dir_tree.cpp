@@ -143,6 +143,30 @@ void describe(Object& o, StepDirMotor& m) {
         .doc("Moves to a commanded position (1/256 full-step), the nearest pulse; replaces a running move's end. "
              "force: over a velocity, or with the position unknown")
         .ui("enabledWhen", "claimed=false");
+    o.action("setMoveRates",
+             [&m](JsonVariantConst arg) -> Check {
+                 if (!arg.is<JsonObjectConst>()) {
+                     return Check::fail(Status::InvalidValue, "expected {maxSpeed?, acceleration?, deceleration?}");
+                 }
+                 Check c = claimed(m);
+                 if (!c.isOk()) return c;
+                 StepDirMotor::MoveRates r = m.moveRates();
+                 const char* names[] = {"maxSpeed", "acceleration", "deceleration"};
+                 float* fields[] = {&r.maxSpeed, &r.acceleration, &r.deceleration};
+                 for (size_t i = 0; i < 3; i++) {
+                     const JsonVariantConst v = arg[names[i]];
+                     if (v.isNull()) continue;
+                     if (!v.is<float>()) return Check::fail(Status::InvalidValue, "rates must be numbers");
+                     *fields[i] = v.as<float>();
+                 }
+                 if (!m.setMoveRates(r.maxSpeed, r.acceleration, r.deceleration)) {
+                     return Check::fail(Status::NotAllowed, "no move running, or invalid rates");
+                 }
+                 return Check::ok();
+             })
+        .doc("Changes the running move's speed and rates as it plays (µsteps/s, µsteps/s²); a field left out "
+             "keeps its value, the end stays")
+        .ui("enabledWhen", "claimed=false");
     o.value("commandedPosition256", [&m] { return m.commandedPosition256(); })
         .unit("1/256 full-step")
         .watch()
