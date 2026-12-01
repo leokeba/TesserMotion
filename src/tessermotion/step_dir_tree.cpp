@@ -97,7 +97,7 @@ void describe(Object& o, StepDirMotor& m) {
         .watch()
         .ui("keepalive", 400)
         .ui("enabledWhen", "claimed=false")
-        .doc("Turns the motor, for the deadman time unless rewritten");
+        .doc("Turns the motor, for the deadman time unless rewritten; takes a running move over without stopping");
     o.action("stop",
              [&m]() -> Check {
                  Check c = claimed(m);

@@ -184,6 +184,7 @@ namespace {
 constexpr uint8_t kVelocity = 0;
 constexpr uint8_t kMove = 1;
 constexpr uint8_t kStop = 2;
+constexpr uint8_t kTakeVelocity = 3;  // posted only: a velocity takes a move's train over
 
 bool unitsFor(uint16_t microsteps, int64_t& units) {
     if (microsteps == 0 || microsteps > StepDirMotor::kPositionUnitsPerFullStep ||
@@ -411,6 +412,10 @@ void StepDirMotor::takeMailbox() {
     if (mode == kVelocity && mode_ != kVelocity) return;
     planner_.setProfile(profile);
     if (mode == kVelocity) return;
+    if (mode == kTakeVelocity) {
+        mode_ = kVelocity;  // from the move's speed, toward target_
+        return;
+    }
     if (mode != kMove) {
         mode_ = kStop;
         return;
@@ -450,11 +455,24 @@ bool StepDirMotor::enabled() { return group_.enabled(); }
 
 bool StepDirMotor::setVelocity(float microstepsPerSecond) {
     Guard g(lock());
-    if (moveActive_ || !group_.enabled() || !chip_.present()) return false;
+    settleTrain();
+    if (!group_.enabled() || !chip_.present()) return false;
     if (!isfinite(microstepsPerSecond)) microstepsPerSecond = 0;
-    const float limit = settings.maxSpeed > 0 ? settings.maxSpeed : 0;
+    const float limit = speedLimit();
     if (microstepsPerSecond > limit) microstepsPerSecond = limit;
     if (microstepsPerSecond < -limit) microstepsPerSecond = -limit;
+    if (moveActive_) {
+        // The velocity takes over from the move's speed, without stopping;
+        // the pulses so far still count.
+        endMove(MoveState::Cancelled);
+        if (train_) {
+            const float acceleration = ramp.acceleration > 0 ? ramp.acceleration : 0;
+            StepPlanner scratch;
+            scratch.configure(acceleration, config_.tickHz, config_.highTicks + 2);
+            trainAcceleration_ = acceleration;
+            post(kTakeVelocity, 0, scratch.profile());
+        }
+    }
     velocity_ = microstepsPerSecond;
     target_.store(static_cast<int32_t>(lroundf(microstepsPerSecond)), std::memory_order_relaxed);
     renewedUs_ = nowUs();

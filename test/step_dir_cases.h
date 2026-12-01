@@ -595,7 +595,6 @@ TEST(step_dir_force_takes_over_a_velocity) {
     CHECK(!r.motor1.moveTo(0, 500, 20000, 20000));
     CHECK(r.motor1.moveTo(0, 500, 20000, 20000, true));  // back where it started
     CHECK(r.motor1.velocity() == 0);
-    CHECK(!r.motor1.setVelocity(100));  // the move has the motor now
     const size_t out = 60 + r.out1.pump(100000);  // brakes, the train ends
     r.tick(3);                                    // commit, DIR, start
     CHECK(r.out1.running());
@@ -726,6 +725,61 @@ TEST(step_dir_a_lowered_max_speed_applies_to_what_plays) {
     r.motor1.settings.maxSpeed = 300;
     r.tick();
     CHECK(r.motor1.velocity() == -300);
+}
+
+TEST(step_dir_velocity_takes_over_a_running_move_without_stopping) {
+    StepDirRig r;
+    r.motor1.ramp.acceleration = 8000;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveTo(5000 * 16, 2000, 8000, 8000));
+    r.tick(2);
+    size_t pulses = r.out1.pump(1000);
+    CHECK_EQ(r.out1.periods.back(), 5000u);  // cruising at 2000
+    CHECK(r.motor1.setVelocity(500));
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Cancelled);
+    CHECK(r.motor1.velocity() == 500);
+    pulses += r.out1.pump(1000);
+    CHECK_EQ(r.out1.periods.back(), 20000u);  // down to 500 on the ramp
+    CHECK(r.out1.running());
+    CHECK_EQ(r.out1.starts, 1u);
+    r.motor1.hold();
+    pulses += r.out1.pump(100000);
+    r.tick();
+    CHECK(r.motor1.commandedPositionValid());
+    CHECK_EQ(r.motor1.commandedPosition256(), static_cast<int64_t>(pulses) * 16);
+}
+
+TEST(step_dir_velocity_against_a_move_brakes_and_turns) {
+    StepDirRig r;
+    r.motor1.ramp.acceleration = 8000;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveTo(5000 * 16, 2000, 8000, 8000));
+    r.tick(2);
+    const size_t forward = r.out1.pump(1000);
+    CHECK(r.motor1.setVelocity(-1000));
+    const size_t braking = r.out1.pump(100000);  // to rest, the train ends
+    CHECK(!r.out1.running());
+    r.tick(3);  // commit, DIR, start
+    CHECK(r.out1.running());
+    CHECK(!r.dirHigh1());
+    const size_t back = r.out1.pump(300);
+    r.motor1.hold();
+    const size_t stop = r.out1.pump(100000);
+    r.tick();
+    CHECK_EQ(r.motor1.commandedPosition256(),
+             (static_cast<int64_t>(forward + braking) - static_cast<int64_t>(back + stop)) * 16);
+    CHECK(r.motor1.commandedPositionValid());
+}
+
+TEST(step_dir_velocity_before_a_move_starts_replaces_it) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveRelative(100, 500, 1000, 1000));
+    CHECK(r.motor1.setVelocity(-200));  // not started: nothing played
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Cancelled);
+    r.tick(2);
+    CHECK(r.out1.running());
+    CHECK(!r.dirHigh1());
 }
 
 TEST(step_dir_zero_commanded_position_requires_enabled_idle_motor) {

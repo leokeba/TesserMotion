@@ -128,6 +128,8 @@ public:
     // MotionDrive. enable() enables the whole group: the enable line is shared.
     void enable(bool on) override;
     bool enabled() override;
+    // During a move, the velocity takes it over from its speed without
+    // stopping (the move ends `cancelled`, the position still exact).
     bool setVelocity(float microstepsPerSecond) override;
     float velocity() override;
     float actualVelocity() override;
