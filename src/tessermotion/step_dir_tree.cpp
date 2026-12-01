@@ -38,6 +38,26 @@ const char* moveStateName(StepDirMotor::MoveState state) {
     return "failed";
 }
 
+// The rates every move takes, and its optional `force`.
+struct MoveArgs {
+    float maxSpeed, acceleration, deceleration;
+    bool force;
+};
+
+bool moveArgs(JsonVariantConst arg, MoveArgs& out) {
+    const JsonVariantConst maxSpeed = arg["maxSpeed"];
+    const JsonVariantConst acceleration = arg["acceleration"];
+    const JsonVariantConst deceleration = arg["deceleration"];
+    const JsonVariantConst force = arg["force"];
+    if (!maxSpeed.is<float>() || !acceleration.is<float>() || !deceleration.is<float>()) return false;
+    if (!force.isNull() && !force.is<bool>()) return false;
+    out = {maxSpeed.as<float>(), acceleration.as<float>(), deceleration.as<float>(), force.as<bool>()};
+    return true;
+}
+
+const char* kMoveRefused =
+    "move refused: disabled, absent, invalid parameters, or a velocity set or the position unknown without force";
+
 }  // namespace
 
 void describe(Object& o, StepDirGroup& group) {
@@ -89,27 +109,39 @@ void describe(Object& o, StepDirMotor& m) {
         .ui("enabledWhen", "claimed=false");
     o.action("moveRelative",
              [&m](JsonVariantConst arg) -> Check {
-                 if (!arg.is<JsonObjectConst>()) {
-                     return Check::fail(Status::InvalidValue, "expected {steps, maxSpeed, acceleration, deceleration}");
-                 }
                  const JsonVariantConst steps = arg["steps"];
-                 const JsonVariantConst maxSpeed = arg["maxSpeed"];
-                 const JsonVariantConst acceleration = arg["acceleration"];
-                 const JsonVariantConst deceleration = arg["deceleration"];
-                 if (!steps.is<int32_t>() || !maxSpeed.is<float>() || !acceleration.is<float>() ||
-                     !deceleration.is<float>()) {
-                     return Check::fail(Status::InvalidValue, "steps must be an integer and speed/rates numbers");
+                 MoveArgs a;
+                 if (!arg.is<JsonObjectConst>() || !steps.is<int32_t>() || !moveArgs(arg, a)) {
+                     return Check::fail(Status::InvalidValue,
+                                        "expected {steps (integer), maxSpeed, acceleration, deceleration, force?}");
                  }
                  Check c = claimed(m);
                  if (!c.isOk()) return c;
-                 if (!m.moveRelative(steps.as<int32_t>(), maxSpeed.as<float>(), acceleration.as<float>(),
-                                     deceleration.as<float>())) {
-                     return Check::fail(Status::NotAllowed,
-                                        "move refused: disabled, absent, busy, invalid parameters, or position unknown");
+                 if (!m.moveRelative(steps.as<int32_t>(), a.maxSpeed, a.acceleration, a.deceleration, a.force)) {
+                     return Check::fail(Status::NotAllowed, kMoveRefused);
                  }
                  return Check::ok();
              })
-        .doc("Moves an exact number of STEP pulses; maxSpeed is µsteps/s, acceleration and deceleration are µsteps/s²")
+        .doc("Moves an exact number of STEP pulses, or adds them to a running move; maxSpeed is µsteps/s, "
+             "acceleration and deceleration µsteps/s². force: over a velocity, or with the position unknown")
+        .ui("enabledWhen", "claimed=false");
+    o.action("moveTo",
+             [&m](JsonVariantConst arg) -> Check {
+                 const JsonVariantConst position = arg["position256"];
+                 MoveArgs a;
+                 if (!arg.is<JsonObjectConst>() || !position.is<int64_t>() || !moveArgs(arg, a)) {
+                     return Check::fail(Status::InvalidValue,
+                                        "expected {position256 (integer), maxSpeed, acceleration, deceleration, force?}");
+                 }
+                 Check c = claimed(m);
+                 if (!c.isOk()) return c;
+                 if (!m.moveTo(position.as<int64_t>(), a.maxSpeed, a.acceleration, a.deceleration, a.force)) {
+                     return Check::fail(Status::NotAllowed, kMoveRefused);
+                 }
+                 return Check::ok();
+             })
+        .doc("Moves to a commanded position (1/256 full-step), the nearest pulse; replaces a running move's end. "
+             "force: over a velocity, or with the position unknown")
         .ui("enabledWhen", "claimed=false");
     o.value("commandedPosition256", [&m] { return m.commandedPosition256(); })
         .unit("1/256 full-step")
@@ -118,7 +150,7 @@ void describe(Object& o, StepDirMotor& m) {
         .doc("Open-loop endpoint in canonical 1/256 full-step units, independent of the chip's MRES");
     o.value("commandedPositionValid", [&m] { return m.commandedPositionValid(); })
         .watch()
-        .doc("False after untracked velocity pulses, a mid-move MRES change, or an abrupt in-flight interruption");
+        .doc("False after a disable while pulses play, or an MRES change while they do; the count goes on");
     o.action("zeroCommandedPosition",
              [&m]() -> Check {
                  Check c = claimed(m);
@@ -129,6 +161,22 @@ void describe(Object& o, StepDirMotor& m) {
                  return Check::ok();
              })
         .doc("Asserts the current shaft position is zero; enabled and idle, does not move or home the motor")
+        .ui("enabledWhen", "claimed=false");
+    o.action("setCommandedPosition",
+             [&m](JsonVariantConst arg) -> Check {
+                 const JsonVariantConst position = arg["position256"];
+                 if (!arg.is<JsonObjectConst>() || !position.is<int64_t>()) {
+                     return Check::fail(Status::InvalidValue, "expected {position256 (integer)}");
+                 }
+                 Check c = claimed(m);
+                 if (!c.isOk()) return c;
+                 if (!m.setCommandedPosition(position.as<int64_t>())) {
+                     return Check::fail(Status::InvalidValue, "position out of range");
+                 }
+                 return Check::ok();
+             })
+        .doc("Asserts the shaft is at this position (1/256 full-step) and marks it valid, at any time: exact at "
+             "rest, within the queued pulses while moving; does not move the motor")
         .ui("enabledWhen", "claimed=false");
     o.value("moveState", [&m] { return std::string(moveStateName(m.moveState())); })
         .watch()

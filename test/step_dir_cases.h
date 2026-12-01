@@ -256,17 +256,15 @@ TEST(step_dir_relative_moves_commit_exact_open_loop_endpoints) {
     CHECK(r.motor1.moveRelative(1000, 800, 1200, 4000));
     CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Running);
     CHECK_EQ(r.motor1.commandedPosition256(), 0);  // not committed until drained
-    CHECK(!r.motor1.moveRelative(1, 100, 1000, 1000));
 
     r.tick(2);
     CHECK(r.out1.running());
     CHECK_EQ(r.out1.pump(2000), 1000u);
     CHECK(!r.out1.running());
-    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Running);
-    CHECK_EQ(r.motor1.commandedPosition256(), 0);
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);  // drained: settled on read
+    CHECK_EQ(r.motor1.commandedPosition256(), 16000);
     r.tick();
     CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
-    CHECK_EQ(r.motor1.commandedPosition256(), 16000);
     CHECK(r.motor1.commandedPositionValid());
     CHECK(r.motor1.actualVelocity() == 0);
 
@@ -296,7 +294,6 @@ TEST(step_dir_hold_decelerates_relative_move_and_keeps_commanded_position_valid)
     CHECK_EQ(r.motor1.commandedPosition256(), 0);
     CHECK(r.out1.pump(100000) > 0);
     CHECK(!r.out1.running());
-    CHECK_EQ(r.motor1.commandedPosition256(), 0);  // completion is observed by update()
     r.tick();
     CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Cancelled);
     CHECK(r.motor1.commandedPositionValid());
@@ -315,7 +312,7 @@ TEST(step_dir_disable_interrupts_relative_move_and_invalidates_position) {
     r.motor1.enable(false);
     CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Interrupted);
     CHECK(!r.motor1.commandedPositionValid());
-    CHECK_EQ(r.motor1.commandedPosition256(), 0);
+    CHECK_EQ(r.motor1.commandedPosition256(), 160);  // the generated pulses, though some may not have played
 }
 
 TEST(step_dir_mres_change_during_relative_move_interrupts_and_invalidates_position) {
@@ -329,7 +326,7 @@ TEST(step_dir_mres_change_during_relative_move_interrupts_and_invalidates_positi
     r.tick();
     CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Interrupted);
     CHECK(!r.motor1.commandedPositionValid());
-    CHECK_EQ(r.motor1.commandedPosition256(), 0);
+    CHECK_EQ(r.motor1.commandedPosition256(), 160);  // counted at the old resolution
     CHECK(!r.out1.running());
 }
 
@@ -472,6 +469,191 @@ TEST(step_dir_zero_after_a_drained_velocity_train_is_not_overwritten) {
     CHECK_EQ(r.motor1.commandedPosition256(), 0);
 }
 
+TEST(step_planner_knows_whether_it_can_stop_in_time) {
+    StepPlanner p;
+    p.configureMove(1000, 10000, 10000, kPlannerHz, 2);
+    p.start(1);
+    for (uint64_t left = 100000; left > 99000; --left) p.nextMove(left);
+    CHECK(fabsf(p.speed() - 1000) < 1);
+    // v²/2a = 1000² / 20000 = 50 pulses to stop.
+    CHECK(!p.canStopWithin(40));
+    CHECK(p.canStopWithin(60));
+    CHECK(!p.canStopWithin(0));
+    StepPlanner rest;
+    rest.configureMove(1000, 10000, 10000, kPlannerHz, 2);
+    CHECK(rest.canStopWithin(1));
+}
+
+TEST(step_dir_relative_moves_add_up_while_running) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveRelative(1000, 800, 1200, 4000));
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(100), 100u);
+    CHECK(r.motor1.moveRelative(500, 800, 1200, 4000));  // the running move goes on
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Running);
+    CHECK_EQ(r.out1.pump(100000), 1400u);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 1500 * 16);
+    CHECK_EQ(r.out1.starts, 1u);  // without a stop between
+}
+
+TEST(step_dir_move_to_retargets_behind_by_braking_and_coming_back) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveTo(1000 * 16, 800, 1200, 4000));
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(300), 300u);
+    CHECK(r.dirHigh1());
+    CHECK(r.motor1.moveTo(100 * 16, 800, 1200, 4000));  // behind
+    const size_t out = 300 + r.out1.pump(100000);       // brakes: the train ends past 300
+    CHECK(out > 300u);
+    CHECK(!r.out1.running());
+    r.tick();  // the first train committed, DIR turns
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Running);
+    CHECK_EQ(r.motor1.commandedPosition256(), static_cast<int64_t>(out) * 16);
+    CHECK(!r.dirHigh1());
+    r.tick();  // after the setup time, back
+    CHECK(r.out1.running());
+    CHECK_EQ(r.out1.pump(100000), out - 100);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 100 * 16);
+    CHECK(r.motor1.commandedPositionValid());
+}
+
+TEST(step_dir_move_to_too_close_ahead_overshoots_and_returns) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveTo(5000 * 16, 2000, 4000, 4000));
+    r.tick(2);
+    r.out1.pump(1000);  // at speed: 2000² / 8000 = 500 pulses to stop
+    CHECK(r.motor1.moveTo(1010 * 16, 2000, 4000, 4000));
+    const size_t out = 1000 + r.out1.pump(100000);
+    CHECK(out > 1010u);
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(100000), out - 1010);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 1010 * 16);
+}
+
+TEST(step_dir_move_to_rounds_to_the_nearest_pulse) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveTo(10 * 16 + 9, 800, 1200, 4000));
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(1000), 11u);
+    r.tick();
+    CHECK_EQ(r.motor1.commandedPosition256(), 11 * 16);
+    CHECK(r.motor1.moveTo(11 * 16 + 3, 800, 1200, 4000));  // already there
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+}
+
+TEST(step_dir_hold_then_retarget_resumes_the_move) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveTo(1000 * 16, 300, 1000, 1000));
+    r.tick(2);
+    r.out1.pump(50);
+    r.motor1.hold();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Stopping);
+    CHECK(r.motor1.moveTo(500 * 16, 300, 1000, 1000));
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Running);
+    CHECK_EQ(r.out1.pump(100000), 450u);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 500 * 16);
+}
+
+TEST(step_dir_move_blends_from_a_velocity_braking_out) {
+    StepDirRig r;
+    r.motor1.ramp.acceleration = 20000;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(500));
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(50), 50u);
+    r.motor1.hold();  // 0 set, the train still playing
+    CHECK(r.out1.running());
+    CHECK(r.motor1.moveRelative(200, 500, 20000, 20000));  // no force needed
+    CHECK_EQ(r.out1.pump(100000), 200u);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 250 * 16);
+    CHECK_EQ(r.out1.starts, 1u);
+}
+
+TEST(step_dir_force_takes_over_a_velocity) {
+    StepDirRig r;
+    r.motor1.ramp.acceleration = 20000;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(-500));
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(60), 60u);
+    CHECK(!r.motor1.moveRelative(100, 500, 20000, 20000));  // a velocity is set
+    CHECK(!r.motor1.moveTo(0, 500, 20000, 20000));
+    CHECK(r.motor1.moveTo(0, 500, 20000, 20000, true));  // back where it started
+    CHECK(r.motor1.velocity() == 0);
+    CHECK(!r.motor1.setVelocity(100));  // the move has the motor now
+    const size_t out = 60 + r.out1.pump(100000);  // brakes, the train ends
+    r.tick(3);                                    // commit, DIR, start
+    CHECK(r.out1.running());
+    CHECK_EQ(r.out1.pump(100000), out);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 0);
+    CHECK(r.motor1.commandedPositionValid());
+}
+
+TEST(step_dir_force_moves_with_an_invalid_position) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(400));
+    r.tick(2);
+    r.out1.pump(10);
+    r.motion.stopAll();
+    CHECK(!r.motor1.commandedPositionValid());
+    const int64_t before = r.motor1.commandedPosition256();
+    r.motor1.enable(true);
+    CHECK(!r.motor1.moveRelative(-30, 300, 1000, 1000));
+    CHECK(r.motor1.moveRelative(-30, 300, 1000, 1000, true));
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(100000), 30u);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK(!r.motor1.commandedPositionValid());  // still unknown, still counted
+    CHECK_EQ(r.motor1.commandedPosition256(), before - 30 * 16);
+}
+
+TEST(step_dir_set_commanded_position_at_rest_and_while_moving) {
+    StepDirRig r;
+    CHECK(r.motor1.setCommandedPosition(5000));
+    CHECK_EQ(r.motor1.commandedPosition256(), 5000);
+    r.motor1.enable(true);
+    r.motor1.setVelocity(400);
+    r.tick(2);
+    r.out1.pump(10);
+    r.motion.stopAll();
+    CHECK(!r.motor1.commandedPositionValid());
+    CHECK(r.motor1.setCommandedPosition(-160));
+    CHECK(r.motor1.commandedPositionValid());
+    CHECK_EQ(r.motor1.commandedPosition256(), -160);
+
+    // While a move plays: the pulses so far are where it says, and the move
+    // keeps its remaining distance.
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveRelative(1000, 800, 1200, 4000));
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(100), 100u);
+    CHECK(r.motor1.setCommandedPosition(0));
+    CHECK_EQ(r.out1.pump(100000), 900u);
+    r.tick();
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK_EQ(r.motor1.commandedPosition256(), 900 * 16);
+    CHECK(!r.motor1.setCommandedPosition(int64_t(1) << 62));
+}
+
 TEST(step_dir_zero_commanded_position_requires_enabled_idle_motor) {
     StepDirRig r;
     CHECK(!r.motor1.zeroCommandedPosition());
@@ -489,8 +671,6 @@ TEST(step_dir_zero_commanded_position_requires_enabled_idle_motor) {
     CHECK(!r.motor1.zeroCommandedPosition());
     CHECK(r.out1.pump(100000) > 0);
     CHECK(!r.out1.running());
-    CHECK(!r.motor1.zeroCommandedPosition());  // Move completion is finalized by update().
-    r.tick();
 
     CHECK(r.motor1.commandedPositionValid());
     CHECK(r.motor1.commandedPosition256() > 0);
@@ -791,4 +971,24 @@ TEST(step_dir_zero_commanded_position_tree_action) {
     CHECK(r.action("/a/zeroCommandedPosition", "{}").status == tesser::Status::Ok);
     CHECK_EQ(r.get("/a/commandedPosition256").body, "0");
     CHECK_EQ(r.get("/a/commandedPositionValid").body, "true");
+}
+
+TEST(step_dir_move_to_force_and_set_position_tree_actions) {
+    StepDirTreeRig r;
+    CHECK(r.set("/a/enabled", "true").status == tesser::Status::Ok);
+    CHECK(r.action("/a/setCommandedPosition", "{\"position256\":-320}").status == tesser::Status::Ok);
+    CHECK_EQ(r.get("/a/commandedPosition256").body, "-320");
+    CHECK(r.action("/a/moveTo", "{\"position256\":160,\"maxSpeed\":200,\"acceleration\":500,\"deceleration\":800}")
+              .status == tesser::Status::Ok);
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(1000), 30u);
+    r.tick();
+    CHECK_EQ(r.get("/a/commandedPosition256").body, "160");
+    CHECK(r.set("/a/velocity", "100").status == tesser::Status::Ok);
+    const char* move = "{\"steps\":5,\"maxSpeed\":200,\"acceleration\":500,\"deceleration\":800";
+    CHECK(r.action("/a/moveRelative", std::string(move) + "}").status == tesser::Status::NotAllowed);
+    CHECK(r.action("/a/moveRelative", std::string(move) + ",\"force\":1}").status == tesser::Status::InvalidValue);
+    CHECK(r.action("/a/moveRelative", std::string(move) + ",\"force\":true}").status == tesser::Status::Ok);
+    CHECK_EQ(r.get("/a/velocity").body, "0");
+    CHECK(r.action("/a/setCommandedPosition", "{}").status == tesser::Status::InvalidValue);
 }

@@ -30,6 +30,15 @@ namespace tessermotion {
 
 class StepDirGroup;
 
+// A finite move's rates in the planner's fixed point, so a running train can
+// take them without floating point.
+struct StepProfile {
+    uint32_t accelerationQ8 = 0;
+    uint32_t decelerationQ8 = 0;
+    uint32_t maxSpeedQ8 = 0;
+    uint32_t firstPeriodTicks = 1;
+};
+
 // The ramp for one motor: the speed, the period of the next pulse, and the
 // speed after it. Pure: the host tests and the platform's refill both use it.
 class StepPlanner {
@@ -59,6 +68,13 @@ public:
     // Rounded speed for the pulse refill; does not use floating point.
     int32_t roundedSpeed() const;
     int dir() const { return dir_; }
+    // The rates configureMove() set, and setting them on a running train
+    // (integer only: the refill does it).
+    StepProfile profile() const;
+    void setProfile(const StepProfile& profile);
+    // Whether the train, at its speed, can stop at the last of `steps` more
+    // pulses under its deceleration.
+    bool canStopWithin(uint64_t steps) const;
     // Back at rest, without a period (after a stop).
     void rest() {
         speedQ8_ = 0;
@@ -114,15 +130,29 @@ public:
     bool setVelocity(float microstepsPerSecond) override;
     float velocity() override;
     float actualVelocity() override;
-    // Starts an exact, finite relative move in STEP pulses. The move is
-    // accepted only while enabled, present, idle, and position-valid.
-    bool moveRelative(int32_t steps, float maxSpeed, float acceleration, float deceleration);
-    // Canonical open-loop position in 1/256 full-step units, independent of MRES.
+    // An exact, finite move of `steps` STEP pulses. At rest, from here.
+    // During a move, it adds to the move's end and the running move goes on
+    // to the new one. While a velocity brakes out (0 set, the train still
+    // playing), from the pulses so far, without stopping first. Refused
+    // while a velocity is set, or the position is invalid, unless `force`:
+    // then the velocity ends and the move takes over from its speed, or the
+    // move runs with the position still invalid.
+    bool moveRelative(int32_t steps, float maxSpeed, float acceleration, float deceleration, bool force = false);
+    // To `position256` (canonical units), at the nearest pulse: as
+    // moveRelative(), and during a move it replaces the end.
+    bool moveTo(int64_t position256, float maxSpeed, float acceleration, float deceleration, bool force = false);
+    // Canonical open-loop position in 1/256 full-step units, independent of
+    // MRES. Exact at rest; while a train plays, where the train started.
     int64_t commandedPosition256();
     bool commandedPositionValid();
     // Asserts the current shaft position is zero without moving the motor.
     // Accepted only while enabled and fully idle.
     bool zeroCommandedPosition();
+    // Asserts the shaft is at `position256` now and marks the position valid,
+    // at any time. Exact at rest; while a train plays, the pulses the output
+    // holds (a block at most) count as done. A running move keeps its
+    // remaining distance.
+    bool setCommandedPosition(int64_t position256);
     MoveState moveState();
     // A finite move decelerates and drains before returning its final position;
     // velocity motion retains its usual ramp-to-zero behavior.
@@ -148,14 +178,25 @@ private:
     friend class StepDirGroup;
     // Under the lock: the train stops and the motor rests (the group disabled).
     void rest();
-    void interruptMove();
-    void finishMove();
-    // Under the lock: drains the refill's count into a velocity train, and
-    // commits the train's pulses to the position once the output has drained.
-    void settleVelocityTrain();
-    // Under the lock: adds `steps` pulses in `dir` at `microsteps` to the
-    // position, or invalidates it (MRES changed, or no exact count).
+    // Under the lock: drains the refill's count into the train, and once the
+    // output has drained, commits the train to the position and completes or
+    // cancels the move it served.
+    void settleTrain();
+    // Under the lock, after output_.stop(): commits the train's generated
+    // pulses and invalidates the position (the output dropped some).
+    void dropTrain();
     void commitSteps(uint64_t steps, int dir, uint16_t microsteps);
+    // The position plus the playing train's pulses so far.
+    int64_t livePosition256();
+    // Pulses from the position (a playing train's start) to the move's end.
+    int64_t pulsesToEnd() const;
+    void endMove(MoveState state);
+    bool moveGuards(bool force, float& maxSpeed, float acceleration, float deceleration, int64_t& units);
+    bool startMove(int64_t end256, int64_t units, float maxSpeed, float acceleration, float deceleration);
+    // A new end or a stop for the playing train, from the lock's side; the
+    // refill takes it at its next call.
+    void post(uint8_t mode, uint32_t end, const StepProfile& profile);
+    void takeMailbox();
 
     PulseOutput& output_;
     TmcDriver& chip_;
@@ -166,19 +207,25 @@ private:
     // Target and actual velocity: written under the lock, read by the refill.
     std::atomic<int32_t> target_{0};
     std::atomic<int32_t> actual_{0};
-    std::atomic<bool> finiteMoveSource_{false};
-    std::atomic<bool> cancelMoveRequested_{false};
-    // Pulses the refill has given the current train, either kind.
+    // Pulses the refill has given the current train, drained each tick.
     std::atomic<uint32_t> trainSteps_{0};
     std::atomic<bool> outputReady_{false};
     std::atomic<uint32_t> startFailures_{0};
-    // The refill's only.
+    // The mailbox to the refill (a sequence lock).
+    std::atomic<uint32_t> mailboxSeq_{0};
+    std::atomic<uint8_t> mailboxMode_{0};
+    std::atomic<uint32_t> mailboxEnd_{0};  // pulses from the train's start, along it, modulo 2³²
+    std::atomic<uint32_t> mailboxAcceleration_{0};
+    std::atomic<uint32_t> mailboxDeceleration_{0};
+    std::atomic<uint32_t> mailboxMaxSpeed_{0};
+    std::atomic<uint32_t> mailboxFirstPeriod_{0};
+
+    // The refill's only (set by the lock's side while the output is stopped).
     StepPlanner planner_;
-    uint64_t moveStepsRemaining_ = 0;  // the refill's only
-    uint32_t moveStepsRequested_ = 0;  // under the lock
-    float moveMaxSpeed_ = 0;           // under the lock
-    float moveAcceleration_ = 0;       // under the lock
-    float moveDeceleration_ = 0;       // under the lock
+    uint8_t mode_ = 0;                 // velocity, move, or stop
+    uint64_t moveStepsRemaining_ = 0;
+    uint32_t trainGenerated_ = 0;      // modulo 2³²
+    uint32_t seenSeq_ = 0;
 
     // Under the lock.
     float velocity_ = 0;       // as set
@@ -186,17 +233,18 @@ private:
     int dir_ = 1;              // the DIR pin's direction
     uint64_t dirSetUs_ = 0;    // when DIR was set
     bool dirSet_ = false;
-    bool moveActive_ = false;           // under the lock
-    bool moveOutputStarted_ = false;    // under the lock
-    int64_t moveDeltaPosition256_ = 0;  // under the lock
-    uint16_t moveMicrosteps_ = 0;       // MRES captured when the move is accepted
-    uint32_t movePositionUnitsPerStep_ = 0;
-    int moveDirection_ = 1;
-    bool velocityTrain_ = false;        // under the lock: a velocity train not yet committed
-    int velocityTrainDir_ = 1;
-    uint16_t velocityTrainMicrosteps_ = 0;
-    uint64_t velocityTrainSteps_ = 0;   // drained from trainSteps_ each tick
-    int64_t commandedPosition256_ = 0;  // under the lock; zero at boot
+    bool train_ = false;                // a train started and not yet committed
+    int trainDir_ = 1;
+    uint16_t trainMicrosteps_ = 0;
+    uint64_t trainSteps64_ = 0;
+    bool moveActive_ = false;
+    bool moveCancelled_ = false;        // hold() asked for a stop
+    int64_t moveEnd256_ = 0;
+    float moveMaxSpeed_ = 0;
+    float moveAcceleration_ = 0;
+    float moveDeceleration_ = 0;
+    uint16_t moveMicrosteps_ = 0;       // MRES when the move was accepted
+    int64_t commandedPosition256_ = 0;  // zero at boot; a playing train's start
     bool commandedPositionValid_ = true;
     MoveState moveState_ = MoveState::Idle;
     std::string owner_;
