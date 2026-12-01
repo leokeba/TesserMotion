@@ -170,6 +170,7 @@ void StepDirMotor::begin() {
 
 void StepDirMotor::update(uint64_t now) {
     Guard g(lock());
+    settleVelocityTrain();
     if (moveActive_ && chip_.microsteps() != moveMicrosteps_) {
         if (moveOutputStarted_) output_.stop();
         interruptMove();
@@ -188,6 +189,7 @@ void StepDirMotor::update(uint64_t now) {
     }
     if (!group_.enabled() || !outputReady_.load(std::memory_order_relaxed)) return;
     if (output_.running()) return;  // the train brakes to rest by itself
+    settleVelocityTrain();          // it may have drained since the top of this tick
 
     // The train's acceleration, read when it starts (not while it plays).
     if (!moveActive_) planner_.configure(ramp.acceleration, config_.tickHz, config_.highTicks + 2);
@@ -206,6 +208,7 @@ void StepDirMotor::update(uint64_t now) {
     if (now - dirSetUs_ < settings.dirSetupUs) return;
     planner_.start(dir_);
     finiteMoveSource_.store(moveActive_, std::memory_order_relaxed);
+    if (!moveActive_) trainSteps_.store(0, std::memory_order_relaxed);
     if (!output_.start(*this)) {
         finiteMoveSource_.store(false, std::memory_order_relaxed);
         startFailures_.fetch_add(1, std::memory_order_relaxed);
@@ -220,12 +223,60 @@ void StepDirMotor::update(uint64_t now) {
         }
     } else if (moveActive_) {
         moveOutputStarted_ = true;
+    } else {
+        velocityTrain_ = true;
+        velocityTrainDir_ = dir_;
+        velocityTrainMicrosteps_ = chip_.microsteps();
+        velocityTrainSteps_ = 0;
     }
+}
+
+void StepDirMotor::settleVelocityTrain() {
+    if (!velocityTrain_) return;
+    // Read before draining the count: once the output has drained, the
+    // refill is done with this train and the count is whole.
+    const bool drained = !output_.running();
+    velocityTrainSteps_ += trainSteps_.exchange(0, std::memory_order_relaxed);
+    if (chip_.microsteps() != velocityTrainMicrosteps_) commandedPositionValid_ = false;
+    if (!drained) return;
+    velocityTrain_ = false;
+    commitSteps(velocityTrainSteps_, velocityTrainDir_, velocityTrainMicrosteps_);
+    velocityTrainSteps_ = 0;
+}
+
+void StepDirMotor::commitSteps(uint64_t steps, int dir, uint16_t microsteps) {
+    if (!commandedPositionValid_ || steps == 0) return;
+    if (microsteps == 0 || microsteps > kPositionUnitsPerFullStep || kPositionUnitsPerFullStep % microsteps != 0) {
+        commandedPositionValid_ = false;
+        return;
+    }
+    const uint64_t units = static_cast<uint64_t>(kPositionUnitsPerFullStep / microsteps);
+    if (steps > static_cast<uint64_t>(INT64_MAX) / units) {
+        commandedPositionValid_ = false;
+        return;
+    }
+    const int64_t magnitude = static_cast<int64_t>(steps * units);
+    const int64_t delta = dir < 0 ? -magnitude : magnitude;
+    if ((delta > 0 && commandedPosition256_ > INT64_MAX - delta) ||
+        (delta < 0 && commandedPosition256_ < INT64_MIN - delta)) {
+        commandedPositionValid_ = false;
+        return;
+    }
+    commandedPosition256_ += delta;
 }
 
 void StepDirMotor::rest() {
     Guard g(lock());
+    // A train that has already drained ends as it would at the next tick; one
+    // still playing loses the pulses queued past the count: the position goes.
+    settleVelocityTrain();
+    if (moveActive_ && moveOutputStarted_ && !output_.running()) finishMove();
     output_.stop();
+    if (velocityTrain_) {
+        velocityTrain_ = false;
+        velocityTrainSteps_ = 0;
+        commandedPositionValid_ = false;
+    }
     if (moveActive_) interruptMove();
     planner_.rest();
     velocity_ = 0;
@@ -250,7 +301,7 @@ void StepDirMotor::interruptMove() {
 void StepDirMotor::finishMove() {
     finiteMoveSource_.store(false, std::memory_order_relaxed);
     const bool cancelled = cancelMoveRequested_.load(std::memory_order_relaxed);
-    const uint32_t generated = moveStepsGenerated_.load(std::memory_order_relaxed);
+    const uint32_t generated = trainSteps_.load(std::memory_order_relaxed);
     int64_t delta = moveDeltaPosition256_;
     if (cancelled) {
         const int64_t magnitude = static_cast<int64_t>(generated) * movePositionUnitsPerStep_;
@@ -301,13 +352,13 @@ bool StepDirMotor::setVelocity(float microstepsPerSecond) {
     if (microstepsPerSecond < -limit) microstepsPerSecond = -limit;
     velocity_ = microstepsPerSecond;
     target_.store(static_cast<int32_t>(lroundf(microstepsPerSecond)), std::memory_order_relaxed);
-    if (microstepsPerSecond != 0) commandedPositionValid_ = false;
     renewedUs_ = nowUs();
     return true;
 }
 
 bool StepDirMotor::moveRelative(int32_t steps, float maxSpeed, float acceleration, float deceleration) {
     Guard g(lock());
+    settleVelocityTrain();
     if (!group_.enabled() || !chip_.present() || !outputReady_.load(std::memory_order_relaxed) ||
         !commandedPositionValid_ || moveActive_ || velocity_ != 0 || output_.running()) {
         return false;
@@ -341,7 +392,7 @@ bool StepDirMotor::moveRelative(int32_t steps, float maxSpeed, float acceleratio
     moveStepsRemaining_ = steps < 0 ? static_cast<uint64_t>(-static_cast<int64_t>(steps))
                                     : static_cast<uint64_t>(steps);
     moveStepsRequested_ = static_cast<uint32_t>(moveStepsRemaining_);
-    moveStepsGenerated_.store(0, std::memory_order_relaxed);
+    trainSteps_.store(0, std::memory_order_relaxed);
     cancelMoveRequested_.store(false, std::memory_order_relaxed);
     moveMaxSpeed_ = static_cast<float>(roundedSpeed);
     moveAcceleration_ = acceleration;
@@ -374,11 +425,13 @@ float StepDirMotor::actualVelocity() { return static_cast<float>(actual_.load(st
 
 int64_t StepDirMotor::commandedPosition256() {
     Guard g(lock());
+    settleVelocityTrain();
     return commandedPosition256_;
 }
 
 bool StepDirMotor::commandedPositionValid() {
     Guard g(lock());
+    settleVelocityTrain();
     return commandedPositionValid_;
 }
 
@@ -389,6 +442,10 @@ bool StepDirMotor::zeroCommandedPosition() {
         finiteMoveSource_.load(std::memory_order_relaxed) || output_.running()) {
         return false;
     }
+    // A drained velocity train not yet committed is part of the position zeroed.
+    velocityTrain_ = false;
+    velocityTrainSteps_ = 0;
+    trainSteps_.store(0, std::memory_order_relaxed);
     commandedPosition256_ = 0;
     commandedPositionValid_ = true;
     return true;
@@ -457,7 +514,6 @@ size_t StepDirMotor::nextPeriods(uint32_t* ticks, size_t max) {
             ticks[n++] = period;
             if (!cancel) --moveStepsRemaining_;
         }
-        if (n > 0) moveStepsGenerated_.fetch_add(static_cast<uint32_t>(n), std::memory_order_relaxed);
     } else {
         const int32_t target = target_.load(std::memory_order_relaxed);
         while (n < max) {
@@ -466,6 +522,7 @@ size_t StepDirMotor::nextPeriods(uint32_t* ticks, size_t max) {
             ticks[n++] = period;
         }
     }
+    if (n > 0) trainSteps_.fetch_add(static_cast<uint32_t>(n), std::memory_order_relaxed);
     const int32_t speed = planner_.roundedSpeed() * planner_.dir();
     actual_.store(speed, std::memory_order_relaxed);
     return n;

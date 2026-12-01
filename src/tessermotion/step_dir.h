@@ -150,6 +150,12 @@ private:
     void rest();
     void interruptMove();
     void finishMove();
+    // Under the lock: drains the refill's count into a velocity train, and
+    // commits the train's pulses to the position once the output has drained.
+    void settleVelocityTrain();
+    // Under the lock: adds `steps` pulses in `dir` at `microsteps` to the
+    // position, or invalidates it (MRES changed, or no exact count).
+    void commitSteps(uint64_t steps, int dir, uint16_t microsteps);
 
     PulseOutput& output_;
     TmcDriver& chip_;
@@ -162,7 +168,8 @@ private:
     std::atomic<int32_t> actual_{0};
     std::atomic<bool> finiteMoveSource_{false};
     std::atomic<bool> cancelMoveRequested_{false};
-    std::atomic<uint32_t> moveStepsGenerated_{0};
+    // Pulses the refill has given the current train, either kind.
+    std::atomic<uint32_t> trainSteps_{0};
     std::atomic<bool> outputReady_{false};
     std::atomic<uint32_t> startFailures_{0};
     // The refill's only.
@@ -185,6 +192,10 @@ private:
     uint16_t moveMicrosteps_ = 0;       // MRES captured when the move is accepted
     uint32_t movePositionUnitsPerStep_ = 0;
     int moveDirection_ = 1;
+    bool velocityTrain_ = false;        // under the lock: a velocity train not yet committed
+    int velocityTrainDir_ = 1;
+    uint16_t velocityTrainMicrosteps_ = 0;
+    uint64_t velocityTrainSteps_ = 0;   // drained from trainSteps_ each tick
     int64_t commandedPosition256_ = 0;  // under the lock; zero at boot
     bool commandedPositionValid_ = true;
     MoveState moveState_ = MoveState::Idle;

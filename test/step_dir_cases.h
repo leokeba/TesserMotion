@@ -344,12 +344,132 @@ TEST(step_dir_relative_move_start_failure_is_observable) {
     CHECK_EQ(r.motor1.pulseStartFailures(), 1u);
 }
 
-TEST(step_dir_velocity_mode_invalidates_relative_command_position) {
+TEST(step_dir_velocity_mode_counts_its_pulses_into_the_position) {
+    StepDirRig r;
+    r.motor1.ramp.acceleration = 20000;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(500));
+    CHECK(r.motor1.commandedPositionValid());
+    r.tick(2);
+    CHECK(r.out1.running());
+    size_t forward = r.out1.pump(300);
+    CHECK_EQ(forward, 300u);
+    CHECK_EQ(r.motor1.commandedPosition256(), 0);  // committed at rest, not while it plays
+    // Reverse: the forward train brakes to rest, then a backward one plays.
+    CHECK(r.motor1.setVelocity(-500));
+    forward += r.out1.pump(100000);
+    CHECK(!r.out1.running());
+    r.tick();
+    CHECK_EQ(r.motor1.commandedPosition256(), static_cast<int64_t>(forward) * 16);  // 256 / MRES 16
+    r.tick();  // the setup time
+    CHECK(r.out1.running());
+    size_t backward = r.out1.pump(120);
+    r.motor1.hold();
+    backward += r.out1.pump(100000);
+    CHECK(!r.out1.running());
+    r.tick();
+    CHECK(r.motor1.commandedPositionValid());
+    CHECK_EQ(r.motor1.commandedPosition256(), (static_cast<int64_t>(forward) - static_cast<int64_t>(backward)) * 16);
+    // A relative move follows without a zero.
+    CHECK(r.motor1.moveRelative(10, 100, 1000, 1000));
+}
+
+TEST(step_dir_velocity_position_survives_a_deadman_stop) {
     StepDirRig r;
     r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(-1000));
+    r.tick(2);
+    const size_t pulses = r.out1.pump(40);
+    r.tick(60);  // not renewed: the deadman ends the train
+    CHECK_EQ(r.out1.pump(100000), 1u);  // speeds jump: one last pulse at rest's goal
+    CHECK(!r.out1.running());
+    r.tick();
     CHECK(r.motor1.commandedPositionValid());
-    CHECK(r.motor1.setVelocity(100));
+    CHECK_EQ(r.motor1.commandedPosition256(), -static_cast<int64_t>(pulses + 1) * 16);
+}
+
+TEST(step_dir_velocity_counts_a_long_train_across_ticks) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(2000));
+    r.tick(2);
+    size_t pulses = 0;
+    for (int i = 0; i < 50; i++) {
+        pulses += r.out1.pump(40);
+        r.motor1.setVelocity(2000);
+        r.tick();  // drains the count while the train plays
+    }
+    r.motor1.hold();
+    pulses += r.out1.pump(100000);
+    CHECK_EQ(r.motor1.commandedPosition256(), static_cast<int64_t>(pulses) * 16);  // the getter settles too
+    CHECK(r.motor1.commandedPositionValid());
+}
+
+TEST(step_dir_disable_during_velocity_invalidates_position) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(400));
+    r.tick(2);
+    CHECK(r.out1.pump(10) > 0);
+    r.motion.stopAll();
     CHECK(!r.motor1.commandedPositionValid());
+    r.motor1.enable(true);
+    CHECK(!r.motor1.moveRelative(10, 100, 100, 100));
+    CHECK(r.motor1.zeroCommandedPosition());
+    CHECK(r.motor1.moveRelative(10, 100, 100, 100));
+}
+
+TEST(step_dir_disable_after_a_drained_train_keeps_position) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(400));
+    r.tick(2);
+    size_t pulses = r.out1.pump(10);
+    r.motor1.hold();
+    pulses += r.out1.pump(100000);
+    CHECK(!r.out1.running());
+    r.motor1.enable(false);  // before any tick saw the train end
+    CHECK(r.motor1.commandedPositionValid());
+    CHECK_EQ(r.motor1.commandedPosition256(), static_cast<int64_t>(pulses) * 16);
+
+    // The same for a finite move.
+    r.motor1.enable(true);
+    CHECK(r.motor1.moveRelative(-30, 300, 1000, 1000));
+    r.tick(2);
+    CHECK_EQ(r.out1.pump(100000), 30u);
+    r.motor1.enable(false);
+    CHECK(r.motor1.moveState() == StepDirMotor::MoveState::Complete);
+    CHECK(r.motor1.commandedPositionValid());
+    CHECK_EQ(r.motor1.commandedPosition256(), (static_cast<int64_t>(pulses) - 30) * 16);
+}
+
+TEST(step_dir_mres_change_during_velocity_invalidates_position) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(400));
+    r.tick(2);
+    CHECK(r.out1.pump(10) > 0);
+    r.driver1.setMicrosteps(32);
+    r.tick();
+    CHECK(!r.motor1.commandedPositionValid());
+    CHECK(r.out1.running());  // the velocity plays on; only the count is lost
+    r.motor1.hold();
+    r.out1.pump(100000);
+    r.tick();
+    CHECK(!r.motor1.commandedPositionValid());
+}
+
+TEST(step_dir_zero_after_a_drained_velocity_train_is_not_overwritten) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    CHECK(r.motor1.setVelocity(400));
+    r.tick(2);
+    r.out1.pump(10);
+    r.motor1.hold();
+    r.out1.pump(100000);
+    CHECK(r.motor1.zeroCommandedPosition());  // before a tick commits the train
+    r.tick();
+    CHECK_EQ(r.motor1.commandedPosition256(), 0);
 }
 
 TEST(step_dir_zero_commanded_position_requires_enabled_idle_motor) {
