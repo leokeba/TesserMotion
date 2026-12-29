@@ -497,6 +497,11 @@ bool TmcDriver::present() {
     return present_;
 }
 
+bool TmcDriver::stepInput() {
+    Guard g(lock());
+    return present_ && !drives();
+}
+
 uint32_t TmcDriver::registerValue(uint8_t address) {
     Guard g(lock());
     return map_.find(address) ? shadow_[address & 0x7F] : 0;

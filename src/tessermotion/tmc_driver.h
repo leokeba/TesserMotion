@@ -165,6 +165,9 @@ public:
     std::string owner();  // empty when unclaimed
     Status status();
     bool present();
+    // The steps come from the STEP input (a TMC5160 strapped for step and
+    // direction): the chip's own velocity and position mean nothing.
+    bool stepInput();
     // The most current the sense resistor allows, A rms.
     virtual float maxCurrent() const = 0;
 

@@ -522,6 +522,8 @@ stepper/                          Tmc5160 (a Tmc2209 has the same, without targe
   actualVelocity number  (w)      µsteps/s, read-only, ui chart
   claimed       boolean  (w)      true while an application drives the driver; `enabled` is
                                   greyed then, its other controls hidden (ui visibleWhen)
+  stepInput     boolean  (w)      a TMC5160 strapped for step and direction: actualVelocity and
+                                  position mean nothing, and are hidden
   target        integer  (w)      µsteps; not_allowed likewise
   position      integer  (w)      µsteps, read-only, ui chart
   status/       (w)               present, standstill, stealthChop, current (0..31), overtemperature,

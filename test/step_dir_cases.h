@@ -1134,6 +1134,22 @@ TEST(step_dir_set_move_rates_tree_action) {
     CHECK(r.action("/a/setMoveRates", "{\"deceleration\":-1}").status == tesser::Status::NotAllowed);
 }
 
+TEST(tmc_says_its_steps_come_from_the_step_input) {
+    StepDirRig r;
+    r.tick(2);
+    CHECK(r.driver1.stepInput());
+    fake::Gpio gpio;
+    fake::Spi bus;
+    fake::Tmc5160 chip;
+    chip.attach(bus, kCs1);
+    Tmc5160 driver{bus, Tmc5160Config{kCs1, -1}, &gpio};
+    Motion motion;
+    motion.add(driver);
+    motion.begin();
+    motion.step(1000000);
+    CHECK(!driver.stepInput());
+}
+
 TEST(step_dir_live_position_follows_a_playing_train) {
     StepDirRig r;
     r.motor1.enable(true);

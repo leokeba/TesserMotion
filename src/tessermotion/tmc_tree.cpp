@@ -171,9 +171,14 @@ void describeControls(Object& o, TmcDriver& d) {
         .unit("µsteps/s")
         .watch()
         .ui("widget", "chart")
+        .ui("visibleWhen", "stepInput=false")
         .doc("The velocity now: the TMC5160's, or the TMC2209's ramp");
     o.value("claimed", [&d] { return !d.owner().empty(); }).watch()
         .doc("True while an application drives the driver; its controls refuse writes then");
+    o.value("stepInput", [&d] { return d.stepInput(); })
+        .label("Step input")
+        .watch()
+        .doc("The steps come from the STEP input: the chip's own velocity and position mean nothing");
 }
 
 void describeStatus(Object& o, TmcDriver& d) {
@@ -325,7 +330,7 @@ void describe(Object& o, Tmc5160& d) {
         .watch()
         .ui("visibleWhen", "claimed=false")
         .doc("Moves there at the ramp's speed");
-    o.value("position", [&d] { return d.position(); }).unit("µsteps").watch().ui("widget", "chart");
+    o.value("position", [&d] { return d.position(); }).unit("µsteps").watch().ui("widget", "chart").ui("visibleWhen", "stepInput=false");
     describeSettings(o, d);
     describeStatus(o, d);
     auto& ramp = o.object("ramp").persist().label("Ramp").ui("collapsed");
