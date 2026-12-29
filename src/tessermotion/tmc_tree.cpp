@@ -190,14 +190,14 @@ void describeStatus(Object& o, TmcDriver& d) {
     s.value("current", [&d] { return d.status().current; })
         .watch().ui("advanced")
         .doc("The current scale, 0..31: (n + 1)/32 of full scale");
-    s.value("overtemperature", flag(&TmcDriver::Status::overtemperature)).watch();
-    s.value("overtemperatureWarning", flag(&TmcDriver::Status::overtemperatureWarning)).watch();
-    s.value("shortToGround", flag(&TmcDriver::Status::shortToGround)).watch();
-    s.value("shortToSupply", flag(&TmcDriver::Status::shortToSupply)).watch();
-    s.value("openLoad", flag(&TmcDriver::Status::openLoad)).watch().doc("Unreliable at standstill and at speed");
-    s.value("driverError", flag(&TmcDriver::Status::driverError)).watch().doc("The power stage shut down; until enabled again");
+    s.value("overtemperature", flag(&TmcDriver::Status::overtemperature)).watch().ui("style", "danger");
+    s.value("overtemperatureWarning", flag(&TmcDriver::Status::overtemperatureWarning)).watch().ui("style", "danger");
+    s.value("shortToGround", flag(&TmcDriver::Status::shortToGround)).watch().ui("style", "danger");
+    s.value("shortToSupply", flag(&TmcDriver::Status::shortToSupply)).watch().ui("style", "danger");
+    s.value("openLoad", flag(&TmcDriver::Status::openLoad)).watch().ui("style", "danger").doc("Unreliable at standstill and at speed");
+    s.value("driverError", flag(&TmcDriver::Status::driverError)).watch().ui("style", "danger").doc("The power stage shut down; until enabled again");
     s.value("undervoltage", flag(&TmcDriver::Status::undervoltage))
-        .watch()
+        .watch().ui("style", "danger")
         .doc("The charge pump's: the motor supply is missing or too low, and the power stage off");
     s.value("stallGuard", [&d] { return d.status().stallGuard; })
         .watch().ui("advanced")

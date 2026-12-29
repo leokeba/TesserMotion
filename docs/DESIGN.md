@@ -531,7 +531,8 @@ stepper/                          Tmc5160 (a Tmc2209 has the same, without targe
                                   driverError, undervoltage, stallGuard, resets, errors, lastError (enum),
                                   found (enum: stopped, turning, coasting), coasting (enum: none,
                                   stageOff, enablePinHigh, stepDir, directionUnknown)
-                                  (ui advanced but for present and the faults)
+                                  (ui advanced but for present and the faults,
+                                  whose lights are red: ui style danger)
   config/       (p), label "Driver settings", before status
     runCurrent, holdCurrent       A, 0..the most the sense resistor allows
     microsteps                    enum "1".."256", the powers of 2; ui labels ("1 (full steps)")
