@@ -1133,3 +1133,82 @@ TEST(step_dir_set_move_rates_tree_action) {
     CHECK(r.action("/a/setMoveRates", "{\"acceleration\":\"fast\"}").status == tesser::Status::InvalidValue);
     CHECK(r.action("/a/setMoveRates", "{\"deceleration\":-1}").status == tesser::Status::NotAllowed);
 }
+
+TEST(step_dir_live_position_follows_a_playing_train) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    r.motor1.setVelocity(1600);
+    r.tick(2);
+    CHECK(r.out1.running());
+    CHECK_EQ(r.motor1.livePosition256(), 0);
+    r.out1.pump(100);
+    const int64_t live = r.motor1.livePosition256();
+    CHECK(live >= 100 * 16);  // 16 microsteps: 16/256 of a full step each
+    CHECK_EQ(live % 16, 0);
+    CHECK_EQ(r.motor1.commandedPosition256(), 0);  // where the train started
+    r.motor1.hold();
+    for (int i = 0; i < 50 && r.out1.running(); i++) r.out1.pump(1000);
+    r.tick();
+    CHECK(!r.out1.running());
+    CHECK(r.motor1.livePosition256() >= live);
+    CHECK_EQ(r.motor1.livePosition256(), r.motor1.commandedPosition256());
+}
+
+// A chip that lost its power comes back with its stage off, the group still
+// on: its motor isn't enabled any more, and its pulses would move nothing.
+TEST(step_dir_a_chip_reset_underneath_ends_its_motor_only) {
+    StepDirRig r;
+    r.motor1.enable(true);
+    r.motor1.setVelocity(400);
+    r.motor2.setVelocity(400);
+    r.tick(2);
+    CHECK(r.out1.running());
+    CHECK(r.out2.running());
+    r.chip1.powerOn();
+    for (int i = 0; i < 100 && r.motor1.enabled(); i++) {
+        r.motor2.setVelocity(400);
+        r.tick();
+    }
+    r.motor2.setVelocity(400);
+    r.tick();
+    CHECK(!r.motor1.enabled());
+    CHECK_EQ(r.driver1.status().resets, 1u);
+    CHECK(!r.out1.running());
+    CHECK(!r.motor1.commandedPositionValid());
+    CHECK(!r.motor1.setVelocity(400));
+    CHECK(r.motor2.enabled());
+    CHECK(r.out2.running());
+    CHECK(r.motor2.commandedPositionValid());
+    CHECK(!r.gpio.level[kEnable]);  // still low: the group is on
+
+    // Enabled again: its stage back on, and a re-zero holds.
+    r.motor1.enable(true);
+    r.tick(3);
+    CHECK(r.motor1.enabled());
+    CHECK(r.driver1.enabled());
+    CHECK(r.motor1.zeroCommandedPosition());
+    r.tick(3);
+    CHECK(r.motor1.commandedPositionValid());
+    CHECK(r.motor1.setVelocity(400));
+    r.tick(2);
+    CHECK(r.out1.running());
+}
+
+TEST(tmc_driver_error_is_told_anew_when_enabled_again) {
+    StepDirRig r;
+    const uint8_t gstat = 0x01;
+    r.motor1.enable(true);
+    r.tick(2);
+    r.chip1.regs[gstat] |= 1u << 1;  // drv_err, latched
+    r.chip1.regs[gstat] |= 1u << 2;  // uv_cp
+    r.tick(100);
+    CHECK(r.driver1.status().driverError);
+    CHECK(r.driver1.status().undervoltage);
+    r.motor1.enable(false);
+    r.tick(100);
+    CHECK(r.driver1.status().driverError);  // said until enabled again
+    r.motor1.enable(true);
+    r.tick(100);
+    CHECK(!r.driver1.status().driverError);
+    CHECK(r.driver1.status().undervoltage);  // the chip's own, not cleared here
+}

@@ -125,7 +125,11 @@ public:
     // and ramp.acceleration, apply to what plays at the next tick.
     Settings settings;
 
-    // MotionDrive. enable() enables the whole group: the enable line is shared.
+    // MotionDrive. enable() enables the whole group: the enable line is
+    // shared. enabled() is false too once the chip's own power stage went off
+    // by itself (it lost its power, or was lost from the bus and found
+    // again): the pulses stop, the position is invalid, the other motors go
+    // on. enable(true) then turns this chip's stage on again.
     void enable(bool on) override;
     bool enabled() override;
     // During a move, the velocity takes it over from its speed without
@@ -155,6 +159,9 @@ public:
     // Canonical open-loop position in 1/256 full-step units, independent of
     // MRES. Exact at rest; while a train plays, where the train started.
     int64_t commandedPosition256();
+    // The same with the playing train's pulses so far: where the motor is
+    // now, ahead of it by the pulses the output holds (a block at most).
+    int64_t livePosition256();
     bool commandedPositionValid();
     // Asserts the current shaft position is zero without moving the motor.
     // Accepted only while enabled and fully idle.
@@ -197,8 +204,10 @@ private:
     // pulses and invalidates the position (the output dropped some).
     void dropTrain();
     void commitSteps(uint64_t steps, int dir, uint16_t microsteps);
-    // The position plus the playing train's pulses so far.
-    int64_t livePosition256();
+    // livePosition256(), under the lock.
+    int64_t livePosition() const;
+    // The chip's stage went off underneath: see enabled().
+    void lost();
     // Pulses from the position (a playing train's start) to the move's end.
     int64_t pulsesToEnd() const;
     void endMove(MoveState state);
@@ -263,6 +272,7 @@ private:
     uint16_t moveMicrosteps_ = 0;       // MRES when the move was accepted
     int64_t commandedPosition256_ = 0;  // zero at boot; a playing train's start
     bool commandedPositionValid_ = true;
+    bool lost_ = false;  // lost() done, until enabled again
     MoveState moveState_ = MoveState::Idle;
     std::string owner_;
 };

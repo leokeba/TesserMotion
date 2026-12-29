@@ -387,6 +387,7 @@ void TmcDriver::update(uint64_t nowUs) {
     s.shortToSupply = get(common_.s2vsa) || get(common_.s2vsb);
     s.openLoad = get(common_.ola) || get(common_.olb);
     s.driverError = get(common_.drvErr) != 0;
+    s.undervoltage = get(common_.uvCp) != 0;
     s.stallGuard = static_cast<uint16_t>(get(common_.sgResult));
     s.lastError = lastError_;
 }
@@ -401,6 +402,11 @@ void TmcDriver::enable(bool on) {
     Guard g(lock());
     if (on == enabled_) return;
     enabled_ = on;
+    // The chip latches why its stage shut down: asked again, it is told anew
+    // if it still has reason to.
+    if (on && get(common_.drvErr) != 0 && clearCount_ < kMaxClears) {
+        clears_[clearCount_++] = {common_.drvErr.reg, static_cast<uint32_t>(common_.drvErr.set(0, 1))};
+    }
     drive_ = Drive::Hold;
     velocity_ = 0;
 }

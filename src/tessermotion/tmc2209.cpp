@@ -12,7 +12,7 @@ namespace {
 namespace t = tmc2209;
 
 constexpr TmcDriver::Common kCommon = {
-    t::version, Tmc2209::kVersion, t::reset, t::drv_err, t::enn, t::shaft, t::tstep, t::tpwmthrs,
+    t::version, Tmc2209::kVersion, t::reset, t::drv_err, t::uv_cp, t::enn, t::shaft, t::tstep, t::tpwmthrs,
     t::toff, t::hstrt, t::hend, t::tbl, t::mres, t::intpol,
     t::stst, t::stealth, t::cs_actual, t::ot, t::otpw, t::s2ga, t::s2gb, t::s2vsa, t::s2vsb, t::ola, t::olb,
     t::sg_result,

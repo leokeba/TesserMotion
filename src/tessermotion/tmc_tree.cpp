@@ -156,7 +156,7 @@ void describeControls(Object& o, TmcDriver& d) {
         .unit("µsteps/s")
         .watch()
         .ui("keepalive", 400)  // the client renews it well within the deadman (500 ms or more)
-        .ui("enabledWhen", "claimed=false")
+        .ui("visibleWhen", "claimed=false")
         .doc("Turns the motor, for the deadman time unless rewritten");
     o.action("stop",
              [&d]() -> Check {
@@ -166,7 +166,7 @@ void describeControls(Object& o, TmcDriver& d) {
              })
         .doc("Stops the motor, which holds where it stopped")
         .ui("icon", "stop")
-        .ui("enabledWhen", "claimed=false");
+        .ui("visibleWhen", "claimed=false");
     o.value("actualVelocity", [&d] { return d.actualVelocity(); })
         .unit("µsteps/s")
         .watch()
@@ -180,34 +180,37 @@ void describeStatus(Object& o, TmcDriver& d) {
     auto& s = o.object("status");
     auto flag = [&d](bool TmcDriver::Status::*field) { return [&d, field] { return d.status().*field; }; };
     s.value("present", flag(&TmcDriver::Status::present)).watch().doc("The chip answers");
-    s.value("standstill", flag(&TmcDriver::Status::standstill)).watch();
-    s.value("stealthChop", flag(&TmcDriver::Status::stealthChop)).watch().doc("Running in stealthChop now");
+    s.value("standstill", flag(&TmcDriver::Status::standstill)).watch().ui("advanced");
+    s.value("stealthChop", flag(&TmcDriver::Status::stealthChop)).watch().ui("advanced").doc("Running in stealthChop now");
     s.value("current", [&d] { return d.status().current; })
-        .watch()
+        .watch().ui("advanced")
         .doc("The current scale, 0..31: (n + 1)/32 of full scale");
     s.value("overtemperature", flag(&TmcDriver::Status::overtemperature)).watch();
     s.value("overtemperatureWarning", flag(&TmcDriver::Status::overtemperatureWarning)).watch();
     s.value("shortToGround", flag(&TmcDriver::Status::shortToGround)).watch();
     s.value("shortToSupply", flag(&TmcDriver::Status::shortToSupply)).watch();
     s.value("openLoad", flag(&TmcDriver::Status::openLoad)).watch().doc("Unreliable at standstill and at speed");
-    s.value("driverError", flag(&TmcDriver::Status::driverError)).watch().doc("The power stage shut down");
+    s.value("driverError", flag(&TmcDriver::Status::driverError)).watch().doc("The power stage shut down; until enabled again");
+    s.value("undervoltage", flag(&TmcDriver::Status::undervoltage))
+        .watch()
+        .doc("The charge pump's: the motor supply is missing or too low, and the power stage off");
     s.value("stallGuard", [&d] { return d.status().stallGuard; })
-        .watch()
+        .watch().ui("advanced")
         .doc("SG_RESULT: lower is more load (TMC2209: read in turn)");
-    s.value("resets", [&d] { return d.status().resets; }).watch().doc("Times the chip lost power since boot");
+    s.value("resets", [&d] { return d.status().resets; }).watch().ui("advanced").doc("Times the chip lost power since boot");
     s.value("errors", [&d] { return d.status().errors; })
-        .watch()
+        .watch().ui("advanced")
         .doc("Failed transfers since boot, searches for an absent chip included");
     s.value("lastError", [&d] { return d.status().lastError; },
             {"none", "bus", "noReply", "echoOnly", "badReply", "wrongVersion"})
-        .watch()
+        .watch().ui("advanced")
         .doc("Why the last failed transfer failed");
     s.value("found", [&d] { return d.status().found; }, {"stopped", "turning", "coasting"})
-        .watch()
+        .watch().ui("advanced")
         .doc("What the last search found: turning through the ESP's reset (adopted, still enabled), or coasting (wait before enabling)");
     s.value("coasting", [&d] { return d.status().coasting; },
             {"none", "stageOff", "enablePinHigh", "stepDir", "directionUnknown"})
-        .watch()
+        .watch().ui("advanced")
         .doc("Why the last search found the chip coasting");
 }
 
@@ -284,9 +287,11 @@ void describeRegisters(Object& o, TmcDriver& d) {
         .key("name")
         .readOnly()
         .writeAccess(tesser::Access::Admin)
-        .ui("collapsed")
+        .ui("advanced")
         .label("Registers");
     o.file("map")
+        .label("Register map")
+        .ui("advanced")
         .contentType("application/json")
         .download([&map](tesser::FileRequest& r) {
             r.filename = map.chip;
@@ -318,11 +323,11 @@ void describe(Object& o, Tmc5160& d) {
          })
         .unit("µsteps")
         .watch()
-        .ui("enabledWhen", "claimed=false")
+        .ui("visibleWhen", "claimed=false")
         .doc("Moves there at the ramp's speed");
     o.value("position", [&d] { return d.position(); }).unit("µsteps").watch().ui("widget", "chart");
-    describeStatus(o, d);
     describeSettings(o, d);
+    describeStatus(o, d);
     auto& ramp = o.object("ramp").persist().label("Ramp").ui("collapsed");
     setting(ramp, "maxSpeed", d, d.ramp.maxSpeed).range(1, 5000000).unit("µsteps/s");
     setting(ramp, "acceleration", d, d.ramp.acceleration).range(1, 4000000).unit("µsteps/s²").doc("And deceleration");
@@ -331,8 +336,8 @@ void describe(Object& o, Tmc5160& d) {
 
 void describe(Object& o, Tmc2209& d) {
     describeControls(o, d);
-    describeStatus(o, d);
     describeSettings(o, d);
+    describeStatus(o, d);
     auto& ramp = o.object("ramp").persist().label("Ramp").ui("collapsed");
     setting(ramp, "acceleration", d, d.ramp.acceleration)
         .range(0, 4000000)

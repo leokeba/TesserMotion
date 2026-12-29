@@ -100,7 +100,8 @@ public:
         bool shortToGround = false;  // either coil
         bool shortToSupply = false;  // either coil
         bool openLoad = false;       // either coil; unreliable at standstill and at speed
-        bool driverError = false;    // the power stage shut down (a short, overtemperature)
+        bool driverError = false;    // the power stage shut down (a short, overtemperature); latched until enabled again
+        bool undervoltage = false;   // the charge pump's: the motor supply is missing or too low, the stage off
         uint16_t stallGuard = 0;     // SG_RESULT: lower is more load (TMC2209: read in turn)
         uint32_t resets = 0;         // times the chip was reset (lost power) since boot
         uint32_t errors = 0;         // failed transfers since boot, searches for an absent chip included
@@ -113,7 +114,7 @@ public:
     struct Common {
         TmcField version;  // in IOIN
         uint8_t expectedVersion;
-        TmcField reset, drvErr;  // GSTAT
+        TmcField reset, drvErr, uvCp;  // GSTAT
         TmcField enn;            // in IOIN: the enable pin, high when disabled
         TmcField shaft;          // GCONF
         TmcField tstep, tpwmthrs;

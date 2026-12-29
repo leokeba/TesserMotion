@@ -218,6 +218,12 @@ void StepDirMotor::begin() {
 void StepDirMotor::update(uint64_t now) {
     Guard g(lock());
     settleTrain();
+    if (group_.enabled() && !chip_.enabled()) {
+        if (!lost_) lost();
+        lost_ = true;
+        return;
+    }
+    lost_ = false;
     if (moveActive_ && chip_.microsteps() != moveMicrosteps_) {
         // The pulses left were counted at the old resolution.
         if (train_) {
@@ -356,7 +362,7 @@ void StepDirMotor::commitSteps(uint64_t steps, int dir, uint16_t microsteps) {
     commandedPosition256_ = next;
 }
 
-int64_t StepDirMotor::livePosition256() {
+int64_t StepDirMotor::livePosition() const {
     if (!train_) return commandedPosition256_;
     int64_t units = 0;
     if (!unitsFor(trainMicrosteps_, units)) return commandedPosition256_;
@@ -449,14 +455,30 @@ void StepDirMotor::rest() {
     actual_.store(0, std::memory_order_relaxed);
 }
 
-void StepDirMotor::enable(bool on) { group_.enable(on); }
+void StepDirMotor::lost() {
+    rest();
+    commandedPositionValid_ = false;  // the shaft was free
+}
 
-bool StepDirMotor::enabled() { return group_.enabled(); }
+void StepDirMotor::enable(bool on) {
+    Guard g(lock());
+    if (on && group_.enabled()) {
+        chip_.enable(true);  // off by itself, the group still on
+        lost_ = false;
+        return;
+    }
+    group_.enable(on);
+}
+
+bool StepDirMotor::enabled() {
+    Guard g(lock());
+    return group_.enabled() && chip_.enabled();
+}
 
 bool StepDirMotor::setVelocity(float microstepsPerSecond) {
     Guard g(lock());
     settleTrain();
-    if (!group_.enabled() || !chip_.present()) return false;
+    if (!enabled() || !chip_.present()) return false;
     if (!isfinite(microstepsPerSecond)) microstepsPerSecond = 0;
     const float limit = speedLimit();
     if (microstepsPerSecond > limit) microstepsPerSecond = limit;
@@ -481,7 +503,7 @@ bool StepDirMotor::setVelocity(float microstepsPerSecond) {
 
 bool StepDirMotor::moveGuards(bool force, float& maxSpeed, float acceleration, float deceleration,
                               int64_t& units) {
-    if (!group_.enabled() || !chip_.present() || !outputReady_.load(std::memory_order_relaxed)) return false;
+    if (!enabled() || !chip_.present() || !outputReady_.load(std::memory_order_relaxed)) return false;
     if (!commandedPositionValid_ && !force) return false;
     if (velocity_ != 0 && !force) return false;
     if (!ratesOk(maxSpeed, acceleration, deceleration)) return false;
@@ -560,7 +582,7 @@ bool StepDirMotor::moveRelative(int32_t steps, float maxSpeed, float acceleratio
     int64_t units = 0;
     if (!moveGuards(force, maxSpeed, acceleration, deceleration, units)) return false;
     // Running moves add up; else from here (a playing train's pulses so far).
-    const int64_t base = moveActive_ ? moveEnd256_ : livePosition256();
+    const int64_t base = moveActive_ ? moveEnd256_ : livePosition();
     return startMove(base + static_cast<int64_t>(steps) * units, units, maxSpeed, acceleration, deceleration);
 }
 
@@ -571,7 +593,7 @@ bool StepDirMotor::moveTo(int64_t position256, float maxSpeed, float acceleratio
     if (!moveGuards(force, maxSpeed, acceleration, deceleration, units)) return false;
     if (position256 > kMaxPosition256 || position256 < -kMaxPosition256) return false;
     // The nearest pulse, on the grid the count is on.
-    const int64_t base = livePosition256();
+    const int64_t base = livePosition();
     const int64_t d = position256 - base;
     const int64_t pulses = (d >= 0 ? d + units / 2 : d - units / 2) / units;
     return startMove(base + pulses * units, units, maxSpeed, acceleration, deceleration);
@@ -608,6 +630,12 @@ int64_t StepDirMotor::commandedPosition256() {
     return commandedPosition256_;
 }
 
+int64_t StepDirMotor::livePosition256() {
+    Guard g(lock());
+    settleTrain();
+    return livePosition();
+}
+
 bool StepDirMotor::commandedPositionValid() {
     Guard g(lock());
     settleTrain();
@@ -617,7 +645,7 @@ bool StepDirMotor::commandedPositionValid() {
 bool StepDirMotor::zeroCommandedPosition() {
     Guard g(lock());
     settleTrain();
-    if (!group_.enabled() || moveActive_ || velocity_ != 0 || train_ ||
+    if (!enabled() || moveActive_ || velocity_ != 0 || train_ ||
         target_.load(std::memory_order_relaxed) != 0 || actual_.load(std::memory_order_relaxed) != 0 ||
         output_.running()) {
         return false;
@@ -631,7 +659,7 @@ bool StepDirMotor::setCommandedPosition(int64_t position256) {
     Guard g(lock());
     settleTrain();
     if (position256 > kMaxPosition256 || position256 < -kMaxPosition256) return false;
-    const int64_t shift = position256 - livePosition256();
+    const int64_t shift = position256 - livePosition();
     const int64_t base = commandedPosition256_ + shift;
     if (base > kMaxPosition256 || base < -kMaxPosition256) return false;
     if (moveActive_) {

@@ -96,7 +96,7 @@ void describe(Object& o, StepDirMotor& m) {
         .unit("µsteps/s")
         .watch()
         .ui("keepalive", 400)
-        .ui("enabledWhen", "claimed=false")
+        .ui("visibleWhen", "claimed=false")
         .doc("Turns the motor, for the deadman time unless rewritten; takes a running move over without stopping");
     o.action("stop",
              [&m]() -> Check {
@@ -106,7 +106,7 @@ void describe(Object& o, StepDirMotor& m) {
              })
         .doc("Ramps a velocity to a stop, or decelerates and drains a relative move; enabled")
         .ui("icon", "stop")
-        .ui("enabledWhen", "claimed=false");
+        .ui("visibleWhen", "claimed=false");
     o.action("moveRelative",
              [&m](JsonVariantConst arg) -> Check {
                  const JsonVariantConst steps = arg["steps"];
@@ -124,7 +124,7 @@ void describe(Object& o, StepDirMotor& m) {
              })
         .doc("Moves an exact number of STEP pulses, or adds them to a running move; maxSpeed is µsteps/s, "
              "acceleration and deceleration µsteps/s². force: over a velocity, or with the position unknown")
-        .ui("enabledWhen", "claimed=false");
+        .ui("visibleWhen", "claimed=false");
     o.action("moveTo",
              [&m](JsonVariantConst arg) -> Check {
                  const JsonVariantConst position = arg["position256"];
@@ -142,7 +142,7 @@ void describe(Object& o, StepDirMotor& m) {
              })
         .doc("Moves to a commanded position (1/256 full-step), the nearest pulse; replaces a running move's end. "
              "force: over a velocity, or with the position unknown")
-        .ui("enabledWhen", "claimed=false");
+        .ui("visibleWhen", "claimed=false");
     o.action("setMoveRates",
              [&m](JsonVariantConst arg) -> Check {
                  if (!arg.is<JsonObjectConst>()) {
@@ -166,7 +166,7 @@ void describe(Object& o, StepDirMotor& m) {
              })
         .doc("Changes the running move's speed and rates as it plays (µsteps/s, µsteps/s²); a field left out "
              "keeps its value, the end stays")
-        .ui("enabledWhen", "claimed=false");
+        .ui("visibleWhen", "claimed=false");
     o.value("commandedPosition256", [&m] { return m.commandedPosition256(); })
         .unit("1/256 full-step")
         .watch()
@@ -185,7 +185,7 @@ void describe(Object& o, StepDirMotor& m) {
                  return Check::ok();
              })
         .doc("Asserts the current shaft position is zero; enabled and idle, does not move or home the motor")
-        .ui("enabledWhen", "claimed=false");
+        .ui("visibleWhen", "claimed=false");
     o.action("setCommandedPosition",
              [&m](JsonVariantConst arg) -> Check {
                  const JsonVariantConst position = arg["position256"];
@@ -201,7 +201,7 @@ void describe(Object& o, StepDirMotor& m) {
              })
         .doc("Asserts the shaft is at this position (1/256 full-step) and marks it valid, at any time: exact at "
              "rest, within the queued pulses while moving; does not move the motor")
-        .ui("enabledWhen", "claimed=false");
+        .ui("visibleWhen", "claimed=false");
     o.value("moveState", [&m] { return std::string(moveStateName(m.moveState())); })
         .watch()
         .doc("Relative move state: idle, running, stopping, complete, cancelled, interrupted, or failed");
